@@ -90,3 +90,4 @@ ENV/
 
 # Local source folder
 src/
+/attachments/
