@@ -32,6 +32,7 @@
 from __future__ import absolute_import
 from __future__ import print_function
 import base64
+import datetime
 import hashlib
 import json
 import getopt
@@ -63,8 +64,9 @@ DELETED_BUG_SIGNATURE = "Deleted Bugzilla Bug"
 FORCE_UPDATES = False
 # Print some debug info
 DEBUG = False
-# Default XML file with Bugzilla export
-XML_FILE = "export.xml"
+# XML file with Bugzilla export (-x). Without it, the bugs are read with the
+# Bugzilla REST API from BUGZILLA_URL (-b).
+XML_FILE = ""
 # GitHub REST API URL
 # See https://developer.github.com/v3/issues/
 GITHUB_API = "https://api.github.com"
@@ -90,13 +92,20 @@ GITHUB_ATTACHMENTS_DIR = "attachments"
 # branch, read from GitHub)
 GITHUB_BRANCH = ""
 # Bugzilla URL, i.e. https://bugzilla.example.org (-b). When it is set, the
-# attachment files are fetched with the Bugzilla REST API and uploaded to
-# the GitHub repository.
+# issues link back to Bugzilla, and the attachment files are fetched with
+# the Bugzilla REST API and uploaded to the GitHub repository. Without an
+# XML file (-x), the bugs themselves are read with the Bugzilla REST API.
 BUGZILLA_URL = ""
 # Bugzilla API key (-k), needed when Bugzilla requires a login
 BUGZILLA_API_KEY = ""
+# Time zone of the dates shown in the issues (-z), as in the XML export,
+# which uses the Bugzilla server's time zone. The REST API gives dates in UTC.
+BUGZILLA_TIMEZONE = "Europe/London"
+# Number of bugs read in each Bugzilla REST API request
+BUGZILLA_BATCH = 100
 # Local folder where the fetched attachment files are kept, so each one is
-# fetched only once. Defaults to "attachments" next to the XML file.
+# fetched only once. Defaults to "attachments" next to the XML file, or in
+# the current folder when the bugs are read with the REST API.
 ATTACHMENTS_CACHE = ""
 
 # Global convertion dictionaries
@@ -1060,6 +1069,382 @@ def bugzilla_bug_url(bug_id):
     return "%s/show_bug.cgi?id=%d" % (BUGZILLA_URL.rstrip("/"), bug_id)
 
 
+def bugzilla_request(path, params=None):
+    """
+    Sends a GET request to the Bugzilla REST API, retrying on network errors
+    and server errors.
+
+    Args:
+        path: The path after /rest/, i.e. "bug/123/comment".
+        params: An optional list of (name, value) query parameters.
+
+    Returns:
+        The decoded JSON answer, which may be a Bugzilla error (with "error"
+        and "message"), or None if Bugzilla still fails after all retries.
+        Exits if Bugzilla requires a login or the API key is wrong.
+    """
+    url = "%s/rest/%s" % (BUGZILLA_URL.rstrip("/"), path)
+    params = list(params or [])
+    if BUGZILLA_API_KEY:
+        # Some Bugzilla servers ignore the X-BUGZILLA-API-KEY header, so the
+        # key goes in the query
+        params.append(("api_key", BUGZILLA_API_KEY))
+    if DEBUG:
+        print("DEBUG GET: %s" % url)
+
+    for attempt in range(1, GITHUB_RETRIES + 1):
+        try:
+            r = requests.get(url, params=params, timeout=GITHUB_TIMEOUT * 5,
+                             headers={"Accept": "application/json"})
+        except requests.exceptions.RequestException as e:
+            # The error may contain the URL: do not print the API key
+            error = str(e)
+            if BUGZILLA_API_KEY:
+                error = error.replace(BUGZILLA_API_KEY, "<API key>")
+            print("WARNING: Bugzilla request %s failed (%s), retrying..."
+                  % (path, error))
+            time.sleep(min(2 ** attempt, 300))
+            continue
+        try:
+            answer = r.json()
+        except ValueError:
+            answer = None
+        if r.status_code >= 500 and not isinstance(answer, dict):
+            print("WARNING: Bugzilla request %s returned %d, retrying..."
+                  % (path, r.status_code))
+            time.sleep(min(2 ** attempt, 300))
+            continue
+        if not isinstance(answer, dict):
+            answer = {"error": True, "message": r.text[:200]}
+        if answer.get("error") and answer.get("code") in (306, 410):
+            # Wrong API key or login required: nothing can be read
+            print("Error reading %s from Bugzilla: %s\n"
+                  "Please give a valid Bugzilla API key with -k"
+                  % (path, answer.get("message")))
+            exit(1)
+        return answer
+    return None
+
+
+def bugzilla_error(answer):
+    """
+    Checks whether a Bugzilla REST API answer is an error. Some errors, i.e.
+    for bugs with no creation date, come back with HTTP status 200.
+    """
+    return answer is None or bool(answer.get("error")) or (
+        "message" in answer and "bugs" not in answer)
+
+
+def bugzilla_date(date):
+    """
+    Converts a REST API date, i.e. "2026-10-01T14:10:58Z", to the format and
+    time zone of the XML export, i.e. "2026-10-01 15:10:58 +0100".
+    """
+    if not date:
+        return ""
+    utc = datetime.datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=datetime.timezone.utc)
+    return utc.astimezone(bugzilla_date.zone).strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+# The time zone of BUGZILLA_TIMEZONE, see bugzilla_timezone_set()
+bugzilla_date.zone = datetime.timezone.utc
+
+
+def bugzilla_timezone_set():
+    """Sets the time zone bugzilla_date() converts to (BUGZILLA_TIMEZONE)."""
+    if BUGZILLA_TIMEZONE.upper() == "UTC":
+        bugzilla_date.zone = datetime.timezone.utc
+        return
+    try:
+        import zoneinfo
+        bugzilla_date.zone = zoneinfo.ZoneInfo(BUGZILLA_TIMEZONE)
+    except Exception as e:
+        print("Error: unknown time zone '%s' (%s).\n"
+              "On Windows, time zones need the tzdata package: "
+              "pip install tzdata" % (BUGZILLA_TIMEZONE, e))
+        exit(1)
+
+
+def bugzilla_flag(value):
+    """Converts a REST API true/false to "1"/"0", as in the XML export."""
+    return "1" if value else "0"
+
+
+def bugzilla_hours(value):
+    """Converts a REST API number of hours to "8.00", as in the XML export."""
+    return "%.2f" % float(value or 0)
+
+
+# Control characters XML cannot contain, so an XML export leaves them out
+XML_INVALID_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def bugzilla_str(value):
+    """Converts a REST API value to a string, as in an XML export."""
+    return XML_INVALID_CHARS.sub("", str(value))
+
+
+def bugzilla_put(obj, key, value):
+    """
+    Adds a value to a bug dictionary the way XML2bug() does: empty values
+    are left out, one value is a string, several values are a list.
+    """
+    if isinstance(value, list):
+        value = [v if isinstance(v, dict) else bugzilla_str(v) for v in value
+                 if v not in (None, "")]
+        if not value:
+            return
+        obj[key] = value[0] if len(value) == 1 else value
+    elif value not in (None, ""):
+        obj[key] = value if isinstance(value, dict) else bugzilla_str(value)
+
+
+def bugzilla_batches(ids):
+    """Splits a list of ids into lists of BUGZILLA_BATCH ids."""
+    return [ids[i:i + BUGZILLA_BATCH]
+            for i in range(0, len(ids), BUGZILLA_BATCH)]
+
+
+def bugzilla_bugs_get(ids):
+    """
+    Gets the fields of bugs with the REST API.
+
+    Bugzilla fails for a bug with no creation date if creation_time is asked
+    for, and then the whole request fails. So creation_time is asked for
+    separately, one bug at a time when a request fails.
+
+    Returns:
+        A dictionary of REST API bugs by bug id.
+    """
+    bugs = {}
+    for batch in bugzilla_batches(ids):
+        answer = bugzilla_request("bug", [
+            ("id", ",".join(map(str, batch))),
+            ("include_fields", "_all"),
+            ("exclude_fields", "creation_time,update_token")])
+        if bugzilla_error(answer):
+            print("Error reading bugs %d-%d from Bugzilla: %s"
+                  % (batch[0], batch[-1], (answer or {}).get("message")))
+            exit(1)
+        for bug in answer["bugs"]:
+            bugs[bug["id"]] = bug
+
+        answer = bugzilla_request("bug", [
+            ("id", ",".join(map(str, batch))),
+            ("include_fields", "id,creation_time")])
+        if bugzilla_error(answer):
+            # One of the bugs has no creation date: ask one by one
+            answer = {"bugs": []}
+            for id in batch:
+                one = bugzilla_request("bug", [
+                    ("id", str(id)), ("include_fields", "id,creation_time")])
+                if bugzilla_error(one):
+                    print("WARNING: bug %d has no creation date on Bugzilla"
+                          % id)
+                else:
+                    answer["bugs"].extend(one["bugs"])
+        for bug in answer["bugs"]:
+            bugs[bug["id"]]["creation_time"] = bug.get("creation_time")
+        print("\tread bugs %d-%d..." % (batch[0], batch[-1]))
+    return bugs
+
+
+def bugzilla_by_bug_get(ids, what, params=None):
+    """
+    Gets the comments or attachments of bugs with the REST API.
+
+    Args:
+        ids: List of bug ids.
+        what: "comment" or "attachment".
+        params: Optional extra query parameters.
+
+    Returns:
+        A dictionary of lists of comments or attachments by bug id.
+    """
+    result = {}
+    for batch in bugzilla_batches(ids):
+        # /rest/bug/comment?ids=... is not accepted, but the first bug in
+        # the path with the others in ids is
+        answer = bugzilla_request(
+            "bug/%d/%s" % (batch[0], what),
+            [("ids", str(id)) for id in batch[1:]] + list(params or []))
+        if bugzilla_error(answer):
+            print("Error reading %ss of bugs %d-%d from Bugzilla: %s"
+                  % (what, batch[0], batch[-1], (answer or {}).get("message")))
+            exit(1)
+        for id, value in answer["bugs"].items():
+            if what == "comment":
+                value = value["comments"]
+            result[int(id)] = value
+    return result
+
+
+def bugzilla_names_get(logins):
+    """
+    Gets the real names of Bugzilla users with the REST API.
+
+    Returns:
+        A dictionary of real names by login. Users Bugzilla does not show
+        are left out.
+    """
+    names = {}
+    logins = sorted(logins)
+    for i in range(0, len(logins), BUGZILLA_BATCH):
+        batch = logins[i:i + BUGZILLA_BATCH]
+        answer = bugzilla_request("user", [("names", n) for n in batch])
+        if bugzilla_error(answer):
+            # One unknown user fails the request: ask one by one
+            answer = {"users": []}
+            for login in batch:
+                one = bugzilla_request("user", [("names", login)])
+                if not bugzilla_error(one) and "users" in one:
+                    answer["users"].extend(one["users"])
+        for user in answer.get("users", []):
+            names[user["name"]] = user.get("real_name", "")
+    return names
+
+
+def bugzilla_api_bugs():
+    """
+    Reads all the bugs with the Bugzilla REST API.
+
+    Returns:
+        A list of Bugzilla bug report dictionaries, exactly as XML2bug()
+        makes them from an XML export, so the rest of the conversion is the
+        same for both.
+    """
+    print("===> Reading the bugs from Bugzilla...")
+    answer = bugzilla_request("bug", [("include_fields", "id"),
+                                      ("limit", "0")])
+    if bugzilla_error(answer):
+        print("Error listing the bugs on Bugzilla: %s"
+              % (answer or {}).get("message"))
+        exit(1)
+    ids = sorted(bug["id"] for bug in answer["bugs"])
+    print("\t%d bugs on Bugzilla" % len(ids))
+    if not ids:
+        return []
+
+    bugs = bugzilla_bugs_get(ids)
+    print("\treading the comments...")
+    comments = bugzilla_by_bug_get(ids, "comment")
+    print("\treading the attachments...")
+    attachments = bugzilla_by_bug_get(ids, "attachment",
+                                      [("exclude_fields", "data")])
+
+    # Comments and attachments only have the login: get the real names
+    names = {}
+    for bug in bugs.values():
+        for field in ("creator", "assigned_to"):
+            detail = bug.get(field + "_detail") or {}
+            names[bug[field]] = detail.get("real_name", "")
+    unknown = {c["creator"] for cs in comments.values() for c in cs}
+    unknown |= {a["creator"] for atts in attachments.values() for a in atts}
+    unknown -= set(names)
+    if unknown:
+        print("\treading the names of %d users..." % len(unknown))
+        names.update(bugzilla_names_get(unknown))
+
+    result = []
+    for id in ids:
+        result.append(bugzilla_api2bug(bugs[id], comments.get(id, []),
+                                       attachments.get(id, []), names))
+    return result
+
+
+def bugzilla_api2bug(rest, comments, attachments, names):
+    """
+    Converts a bug read with the REST API to a Bugzilla bug report
+    dictionary, exactly as XML2bug() makes it from an XML export.
+
+    Args:
+        rest: The bug, as GET /rest/bug returns it.
+        comments: Its comments, as GET /rest/bug/{id}/comment returns them.
+        attachments: Its attachments, without data.
+        names: Real names by login.
+    """
+    bug = {}
+    put = bugzilla_put
+    put(bug, "bug_id", rest["id"])
+    put(bug, "creation_ts", bugzilla_date(rest.get("creation_time")))
+    put(bug, "short_desc", rest.get("summary"))
+    put(bug, "delta_ts", bugzilla_date(rest.get("last_change_time")))
+    put(bug, "reporter_accessible",
+        bugzilla_flag(rest.get("is_creator_accessible")))
+    put(bug, "cclist_accessible", bugzilla_flag(rest.get("is_cc_accessible")))
+    put(bug, "classification", rest.get("classification"))
+    put(bug, "product", rest.get("product"))
+    put(bug, "component", rest.get("component"))
+    put(bug, "version", rest.get("version"))
+    put(bug, "rep_platform", rest.get("platform"))
+    put(bug, "op_sys", rest.get("op_sys"))
+    put(bug, "bug_status", rest.get("status"))
+    put(bug, "resolution", rest.get("resolution"))
+    put(bug, "dup_id", rest.get("dupe_of"))
+    put(bug, "see_also", rest.get("see_also", []))
+    put(bug, "bug_file_loc", rest.get("url"))
+    put(bug, "status_whiteboard", rest.get("whiteboard"))
+    put(bug, "keywords", ", ".join(rest.get("keywords", [])))
+    put(bug, "priority", rest.get("priority"))
+    put(bug, "bug_severity", rest.get("severity"))
+    put(bug, "target_milestone", rest.get("target_milestone"))
+    put(bug, "dependson", rest.get("depends_on", []))
+    put(bug, "blocked", rest.get("blocks", []))
+    put(bug, "everconfirmed", bugzilla_flag(rest.get("is_confirmed")))
+    put(bug, "reporter", rest.get("creator"))
+    bug["reporter.name"] = names.get(rest.get("creator"), "")
+    put(bug, "assigned_to", rest.get("assigned_to"))
+    bug["assigned_to.name"] = names.get(rest.get("assigned_to"), "")
+    put(bug, "qa_contact", rest.get("qa_contact"))
+    put(bug, "alias", rest.get("alias", []))
+    put(bug, "cc", rest.get("cc", []))
+    for field in ("estimated_time", "remaining_time", "actual_time"):
+        put(bug, field, bugzilla_hours(rest.get(field)))
+    put(bug, "deadline", rest.get("deadline"))
+    put(bug, "group", rest.get("groups", []))
+    # The XML export has one <flag> element per flag, and XML2bug() keeps
+    # the attributes of the last one
+    for flag in rest.get("flags", []):
+        for name in ("name", "id", "type_id", "status", "setter"):
+            bug["flag." + name] = str(flag.get(name, ""))
+
+    long_desc = []
+    for comment in comments:
+        c = {}
+        put(c, "commentid", comment["id"])
+        put(c, "comment_count", comment.get("count"))
+        put(c, "who", comment.get("creator"))
+        c["who.name"] = names.get(comment.get("creator"), "")
+        put(c, "bug_when", bugzilla_date(comment.get("creation_time")))
+        put(c, "thetext", comment.get("text"))
+        put(c, "attachid", comment.get("attachment_id"))
+        c["isprivate"] = bugzilla_flag(comment.get("is_private"))
+        long_desc.append(c)
+    put(bug, "long_desc", long_desc)
+
+    attachment = []
+    for att in attachments:
+        a = {}
+        put(a, "attachid", att["id"])
+        put(a, "date", bugzilla_date(att.get("creation_time")))
+        put(a, "delta_ts", bugzilla_date(att.get("last_change_time")))
+        put(a, "desc", att.get("summary"))
+        put(a, "filename", att.get("file_name"))
+        put(a, "type", att.get("content_type"))
+        put(a, "size", att.get("size"))
+        put(a, "attacher", att.get("creator"))
+        a["attacher.name"] = names.get(att.get("creator"), "")
+        for name, field in (("isobsolete", "is_obsolete"),
+                            ("ispatch", "is_patch"),
+                            ("isprivate", "is_private")):
+            a[name] = bugzilla_flag(att.get(field))
+        attachment.append(a)
+    put(bug, "attachment", attachment)
+
+    return bug
+
+
 def bugzilla_attachment_fetch(id, size, path):
     """
     Fetches an attachment file with the Bugzilla REST API into the local
@@ -1075,56 +1460,17 @@ def bugzilla_attachment_fetch(id, size, path):
     """
     if os.path.isfile(path) and os.path.getsize(path) == size:
         return True
-    url = "%s/rest/bug/attachment/%s" % (BUGZILLA_URL.rstrip("/"), id)
-    headers = {"Accept": "application/json"}
-    params = {"include_fields": "data,size"}
-    if BUGZILLA_API_KEY:
-        # Some Bugzilla servers ignore the X-BUGZILLA-API-KEY header, so the
-        # key goes in the query
-        params["api_key"] = BUGZILLA_API_KEY
     print("\tfetching attachment %s from Bugzilla..." % id)
-
-    r = None
-    for attempt in range(1, GITHUB_RETRIES + 1):
-        try:
-            r = requests.get(url, headers=headers, params=params,
-                             timeout=GITHUB_TIMEOUT)
-        except requests.exceptions.RequestException as e:
-            r = None
-            # The error may contain the URL: do not print the API key
-            error = str(e)
-            if BUGZILLA_API_KEY:
-                error = error.replace(BUGZILLA_API_KEY, "<API key>")
-            print("WARNING: fetching attachment %s failed (%s), retrying..."
-                  % (id, error))
-            time.sleep(min(2 ** attempt, 300))
-            continue
-        if r.status_code >= 500:
-            print("WARNING: fetching attachment %s returned %d, retrying..."
-                  % (id, r.status_code))
-            time.sleep(min(2 ** attempt, 300))
-            continue
-        break
-    if r is None or r.status_code >= 500:
+    answer = bugzilla_request("bug/attachment/%s" % id,
+                              [("include_fields", "data,size")])
+    if answer is None:
         print("WARNING: unable to fetch attachment %s from Bugzilla" % id)
         return False
-
-    try:
-        answer = r.json()
-    except ValueError:
-        answer = {}
-    if r.status_code == 401 or answer.get("code") in (410, 306):
-        # Login required or wrong API key: no attachment can be fetched
-        print("Error fetching attachment %s from Bugzilla: %s\n"
-              "Please give a valid Bugzilla API key with -k"
-              % (id, answer.get("message", r.text)))
-        exit(1)
     try:
         data = base64.b64decode(answer["attachments"][str(id)]["data"])
     except (KeyError, TypeError, ValueError):
-        print("WARNING: unable to fetch attachment %s from Bugzilla "
-              "(HTTP %d): %s" % (id, r.status_code,
-                                 answer.get("message", r.text[:200])))
+        print("WARNING: unable to fetch attachment %s from Bugzilla: %s"
+              % (id, answer.get("message", "no data")))
         return False
     if len(data) != size:
         print("WARNING: attachment %s is %d bytes on Bugzilla, but %d bytes "
@@ -1582,27 +1928,43 @@ def bugs2dict(xml_root):
     Returns:
         A new dictionary of converted Bugzilla reports.
     """
+    return bugs2issues([XML2bug(xml_bug) for xml_bug in xml_root.iter("bug")])
+
+
+def bugs2issues(bugs):
+    """
+    Converts Bugzilla bug report dictionaries, read from an XML export
+    (XML2bug()) or with the REST API (bugzilla_api_bugs()), to a dictionary
+    of issues.
+
+    Args:
+        bugs: A list of Bugzilla bug report dictionaries.
+
+    Returns:
+        A new dictionary of converted Bugzilla reports.
+    """
     # Comment numbers of all the bugs first, as comments may refer to the
     # comments of other bugs
     COMMENT_IDS.clear()
-    for xml_bug in xml_root.iter("bug"):
-        ids = COMMENT_IDS.setdefault(int(xml_bug.findtext("bug_id")), {})
-        for number, xml_comment in enumerate(xml_bug.iter("long_desc")):
+    for bug in bugs:
+        ids = COMMENT_IDS.setdefault(int(bug["bug_id"]), {})
+        comments = bug.get("long_desc", [])
+        if not isinstance(comments, list):
+            comments = [comments]
+        for number, comment in enumerate(comments):
             # Bugzilla 5 exports the comment number as comment_count
-            count = xml_comment.findtext("comment_count")
-            if count and count.isdigit():
+            count = comment.get("comment_count", "")
+            if count.isdigit():
                 number = int(count)
-            ids[number] = xml_comment.findtext("commentid")
+            ids[number] = comment.get("commentid")
 
     issues = {}
-    for xml_bug in xml_root.iter("bug"):
-        bug = XML2bug(xml_bug)
+    for bug in bugs:
         issue = bug2issue(bug)
         # Check for duplicates
         id = issue["id"]
         if id in issues:
-            print("Error checking duplicates: #%d is duplicated in '%s'"
-                  % (id, XML_FILE))
+            print("Error checking duplicates: #%d is duplicated" % id)
         issues[id] = issue
 
     return issues
@@ -1717,19 +2079,26 @@ def usage():
     """
     Displays usage information and exits.
     """
-    print("Bugzilla XML export file to GitHub Issues Converter")
+    print("Bugzilla to GitHub Issues Converter")
     print("Usage: %s [-e] [-h] [-f] [-d]" % NAME)
-    print("\t[-x <src XML file>]")
+    print("\t-x <src XML file> | -b <Bugzilla URL>")
     print("\t-o <GitHub owner> -r <GitHub repo> -t <GitHub access token>")
-    print("\t[-b <Bugzilla URL> [-k <Bugzilla API key>] [-c <cache folder>]]")
+    print("\t[-b <Bugzilla URL>] [-k <Bugzilla API key>] [-c <cache folder>]")
+    print("\t[-z <time zone>]")
     print("Where:")
-    print("\t-b  link each issue, comment and attachment back to this")
-    print("\t    Bugzilla, and fetch the attachment files from it to upload")
-    print("\t    them to the '%s' folder of the GitHub repo"
+    print("\t-x  read the bugs from this XML file (exported from Bugzilla)")
+    print("\t-b  without -x, read the bugs from this Bugzilla with its REST")
+    print("\t    API. In both cases, link each issue, comment and attachment")
+    print("\t    back to this Bugzilla, and fetch the attachment files from")
+    print("\t    it to upload them to the '%s' folder of the GitHub repo"
           % GITHUB_ATTACHMENTS_DIR)
     print("\t-k  Bugzilla API key, if Bugzilla requires a login")
     print("\t-c  local folder for the fetched attachment files")
-    print("\t    (default: 'attachments' next to the XML file)")
+    print("\t    (default: 'attachments' next to the XML file, or in the")
+    print("\t    current folder without -x)")
+    print("\t-z  time zone of the dates in the issues when reading with the")
+    print("\t    REST API, as in an XML export (default: %s)"
+          % BUGZILLA_TIMEZONE)
     print("\t-e  use GitHub beta import API")
     print("\t-h  usage information")
     print("\t-f  force updates (actually post the changes to GitHub)")
@@ -1737,6 +2106,8 @@ def usage():
     print("Example:")
     print("\t%s -h" % NAME)
     print("\t%s -x export.xml -o github_login -r GITHUB_REPO -t token" % NAME)
+    print("\t%s -b https://bugzilla.example.org -k api_key"
+          " -o github_login -r GITHUB_REPO -t token" % NAME)
     exit(1)
 
 
@@ -1747,9 +2118,10 @@ def args_parse(argv):
     global FORCE_UPDATES, DEBUG, USE_BETA_API
     global XML_FILE, GITHUB_OWNER, GITHUB_REPO, GITHUB_TOKEN
     global BUGZILLA_URL, BUGZILLA_API_KEY, ATTACHMENTS_CACHE
+    global BUGZILLA_TIMEZONE
 
     try:
-        opts, _ = getopt.getopt(argv, "ehfdo:r:t:x:b:k:c:")
+        opts, _ = getopt.getopt(argv, "ehfdo:r:t:x:b:k:c:z:")
     except getopt.GetoptError:
         usage()
     for opt, arg in opts:
@@ -1783,15 +2155,17 @@ def args_parse(argv):
             BUGZILLA_API_KEY = arg
         elif opt == "-c":
             ATTACHMENTS_CACHE = arg
+        elif opt == "-z":
+            BUGZILLA_TIMEZONE = arg
     if not ATTACHMENTS_CACHE:
         ATTACHMENTS_CACHE = os.path.join(os.path.dirname(XML_FILE),
                                          "attachments")
 
     # Check the arguments
-    if (not XML_FILE or not GITHUB_OWNER or not GITHUB_REPO or
-            not GITHUB_TOKEN):
-        print("Error parsing arguments: "
-              "please specify XML file, GitHub owner, repo and token")
+    if ((not XML_FILE and not BUGZILLA_URL) or not GITHUB_OWNER
+            or not GITHUB_REPO or not GITHUB_TOKEN):
+        print("Error parsing arguments: please specify an XML file or a "
+              "Bugzilla URL, GitHub owner, repo and token")
         print()
         usage()
 
@@ -1808,7 +2182,12 @@ def main(argv):
             stream.reconfigure(errors="backslashreplace")
     args_parse(argv)
     print("===> Converting Bugzilla Bugs to GitHub Issues...")
-    print("\tSource XML file:          %s" % XML_FILE)
+    if XML_FILE:
+        print("\tSource XML file:          %s" % XML_FILE)
+    else:
+        bugzilla_timezone_set()
+        print("\tSource Bugzilla REST API: %s" % BUGZILLA_URL)
+        print("\tDates shown in:           %s" % BUGZILLA_TIMEZONE)
     print("\tDestination GitHub owner: %s" % GITHUB_OWNER)
     print("\tDestination GitHub repo:  %s" % GITHUB_REPO)
     if DEBUG:
@@ -1822,9 +2201,16 @@ def main(argv):
         print("\tAttachments uploaded to:  %s/ on branch %s"
               % (GITHUB_ATTACHMENTS_DIR, GITHUB_BRANCH))
 
-    xml_tree = xml.etree.ElementTree.parse(XML_FILE)
-    xml_root = xml_tree.getroot()
-    issues = bugs2dict(xml_root)
+    if XML_FILE:
+        # -x: the bugs come from the XML export, as before
+        xml_tree = xml.etree.ElementTree.parse(XML_FILE)
+        xml_root = xml_tree.getroot()
+        issues = bugs2dict(xml_root)
+    else:
+        # No -x: the bugs come from the Bugzilla REST API. They are read into
+        # the same dictionaries as from an XML export, so everything after
+        # this is the same for both.
+        issues = bugs2issues(bugzilla_api_bugs())
 
     if BUGZILLA_URL:
         print("===> Uploading the attachment files to GitHub...")
