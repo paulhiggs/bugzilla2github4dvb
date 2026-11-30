@@ -4,9 +4,9 @@
 is a fork of
 [berestovskyy/bugzilla2github](https://github.com/berestovskyy/bugzilla2github).
 Its `master` branch adapts the tool to migrate the DVB Bugzilla (`bugzilla.dvb.org`) to GitHub Issues. It is used
-with XML exports from **Bugzilla version 5.2+**: the export's root element
-reads `<bugzilla version="5.2+" ...>`. It has not been tested with exports from
-other Bugzilla versions.
+with **Bugzilla version 5.2+**, read either from an XML export (the export's
+root element reads `<bugzilla version="5.2+" ...>`) or with the Bugzilla REST
+API. It has not been tested with other Bugzilla versions.
 
 The changes are listed below against the original project (up to commit
 `705e215`). See [README.md](README.md) for the original documentation.
@@ -24,9 +24,14 @@ python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN -f
 # to upload them to GitHub
 python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
     -b https://bugzilla.dvb.org -k BUGZILLA_API_KEY -f
+
+# Read the bugs with the Bugzilla REST API instead of an XML export
+python bugzilla2github -b https://bugzilla.dvb.org -k BUGZILLA_API_KEY \
+    -o OWNER -r REPO -t TOKEN -f
 ```
 
-Requires Python 3 and `requests`.
+Requires Python 3 and `requests`. Reading with the REST API on Windows also
+needs `tzdata` (`pip install tzdata`), for the time zone of the dates.
 
 The token needs **Issues: Read and write** on the target repository
 (fine-grained token) or the `repo` scope (classic token). To upload
@@ -36,7 +41,8 @@ the Bugzilla URL.
 
 A Bugzilla API key is made in Bugzilla under *Preferences → API Keys*.
 `-c FOLDER` sets where the fetched files are kept. The default is an
-`attachments` folder next to the XML file.
+`attachments` folder next to the XML file, or in the current folder when
+there is no XML file.
 
 A real run can be stopped and started again with the same command: issues
 already on GitHub and up to date are skipped, and the run continues from the
@@ -144,6 +150,36 @@ With `-b`, each issue links back to its bug on Bugzilla
 (`show_bug.cgi?id=N`), each comment to itself (`#cN`), and each attachment
 to its Bugzilla page (`attachment.cgi?id=N`). These links stop working when
 `bugzilla.dvb.org` goes offline.
+
+### Reading bugs with the Bugzilla REST API
+
+The bugs can be read from an XML export or with the Bugzilla REST API:
+
+- **With `-x export.xml`**, the export file is used, exactly as before.
+- **Without `-x`**, the bugs are read from the Bugzilla given with `-b`,
+  using the API key given with `-k`.
+
+The API reader builds the same per-bug data the XML reader builds, so
+everything after reading is shared: the conversion to issues, labels,
+milestones, attachments, links, and creating and updating issues on GitHub.
+
+The API data is made to match the export:
+
+- **Dates.** The API gives dates in UTC. They are shown in the time zone
+  of an XML export, which is the Bugzilla server's: `-z` sets it, and the
+  default is `Europe/London`.
+- **Numbers and flags.** Time fields are shown as `8.00`, and true/false
+  values as `1`/`0`.
+- **Real names** of comment authors and attachers are looked up with
+  `GET /rest/user`, as the API gives only their login.
+- **Control characters** that XML cannot hold are removed from the text.
+- **Bugs with no creation date.** 33 DVB bugs have no creation date, and
+  Bugzilla fails when it is asked for one. Those bugs are read without it,
+  and the date of their first comment is used, as with the export.
+
+On the DVB Bugzilla, the two paths give identical issues for all 3,322 bugs
+not changed since the export of 25 November 2026. Reading all the bugs
+with the API takes about a minute, in batches of 100.
 
 ### GitHub milestones
 
