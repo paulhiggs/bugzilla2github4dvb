@@ -1,8 +1,10 @@
 > **bugzilla2github4dvb:** this repository,
 > [paulhiggs/bugzilla2github4dvb](https://github.com/paulhiggs/bugzilla2github4dvb),
-> is a fork used to migrate the DVB Bugzilla to GitHub Issues. Its changes
-> are described in [DVB-README.md](DVB-README.md). The text below is the
-> original project's README.
+> is based on [bugzilla2github](https://github.com/berestovskyy/bugzilla2github)
+> by Andriy Berestovskyy, and is used to migrate the DVB Bugzilla to GitHub
+> Issues. Its changes and acknowledgements are described in
+> [DVB-README.md](DVB-README.md). The text below is the original project's
+> README.
 
 ABOUT
 =====

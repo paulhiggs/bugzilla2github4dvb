@@ -11,6 +11,21 @@ API. It has not been tested with other Bugzilla versions.
 The changes are listed below against the original project (up to commit
 `705e215`). See [README.md](README.md) for the original documentation.
 
+## Acknowledgements
+
+This tool is built on
+[bugzilla2github](https://github.com/berestovskyy/bugzilla2github) by
+**Andriy Berestovskyy**, who wrote the original converter: reading the
+Bugzilla XML export, keeping Bugzilla bug numbers as GitHub issue numbers,
+placeholders for deleted bugs, and the dry-run and resume design that this
+version still relies on. Thanks also to the original project's other
+contributors, among them **Martin Michlmayr** and **Théo Zimmermann**, who
+added support for the GitHub beta import API, and **Miro** and **tpgxyz**.
+
+The original project and this version are licensed under the
+[Apache License 2.0](LICENSE). The original copyright notice is kept in the
+script, and the changes made here are listed below.
+
 ## Usage
 
 ```sh
