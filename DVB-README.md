@@ -3,7 +3,7 @@
 [paulhiggs/bugzilla2github4dvb](https://github.com/paulhiggs/bugzilla2github4dvb)
 is a fork of
 [berestovskyy/bugzilla2github](https://github.com/berestovskyy/bugzilla2github).
-Its `master` branch adapts the tool to migrate the DVB Bugzilla (`bugzilla.dvb.org`) to GitHub Issues. It is used
+Its `main` branch adapts the tool to migrate the DVB Bugzilla (`bugzilla.dvb.org`) to GitHub Issues. It is used
 with **Bugzilla version 5.2+**, read either from an XML export (the export's
 root element reads `<bugzilla version="5.2+" ...>`) or with the Bugzilla REST
 API. It has not been tested with other Bugzilla versions.
