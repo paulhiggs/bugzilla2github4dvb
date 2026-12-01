@@ -1689,7 +1689,9 @@ def comment2dict(bug_id, comment, attachments, used_attachments):
         used_attachments.add(attachid)
         if attachid not in attachments:
             print("WARNING: attachment %s referenced by comment %s "
-                  "is missing from the export" % (attachid, commentid))
+                  "is missing from the %s" % (
+                      attachid, commentid,
+                      "export" if XML_FILE else "Bugzilla REST API"))
         text = "Attachment %s: (not available)" % attachid
         if attachid in attachments:
             text = attachments[attachid]["text"]
