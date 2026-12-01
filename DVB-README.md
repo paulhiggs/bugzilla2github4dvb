@@ -24,6 +24,11 @@ python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN -f
 # to upload them to GitHub
 python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
     -b https://bugzilla.dvb.org -k BUGZILLA_API_KEY -f
+
+# Link contributors to their GitHub profiles, and show full email addresses
+# (for a private repository)
+python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
+    -n logins.csv -m -f
 ```
 
 Requires Python 3 and `requests`.
@@ -174,14 +179,46 @@ identical to the original text.
 
 ### People and email addresses
 
-People with no GitHub login in `EMAIL2LOGIN` are shown by the part of their
+People with no GitHub login (see `-n` below) are shown by the part of their
 email address before the `@`, with their Bugzilla name when there is one, for
 example `Patrick Ladd (pladd)`. Full addresses are no longer published in the
-issue header, CC list, attachments or flags.
+issue header, CC list, attachments or flags, unless `-m` is given.
 
 No `@` is added in front of these names, because `@name` would link to and
 notify whichever GitHub user has that login. Email addresses written inside
 comment text are not changed.
+
+### GitHub logins (`-n`) and full addresses (`-m`)
+
+`-n FILE` reads the Bugzilla email to GitHub login mapping from a CSV file,
+so the addresses do not have to be in the script, which is published in this
+repository. The file needs a header row with the columns `email` and
+`github_login`, in any order and case; other columns, such as `name`, are
+ignored:
+
+```csv
+name,email,github_login
+Jane Doe,jane.doe@example.com,janedoe
+```
+
+- Emails match ignoring case and surrounding spaces.
+- A leading `@` on a login is removed. Rows with no login are skipped.
+- UTF-8 files with or without a byte order mark (as Excel saves them) work.
+- The script stops if the file cannot be read or a column is missing, and
+  warns if one email is given two different logins (the last one is used).
+- A login from the file overrides `EMAIL2LOGIN` for the same address.
+- Only the number of mappings is printed, never the addresses.
+
+Mapped users are shown as a link to their GitHub profile, for example
+`[@janedoe](https://github.com/janedoe)`. This is not an @mention, so the
+import notifies nobody. For the same reason no GitHub assignees are set: the
+assignee is shown in the `To:` line only, and issues can be assigned later
+on their own. This also applies to logins in `EMAIL2LOGIN`.
+
+`-m` shows full email addresses as `mailto:` links, after the GitHub
+profile link or the Bugzilla name, for example
+`Jane Doe ([jane.doe@example.com](mailto:jane.doe@example.com))`. Use it
+only for a private repository.
 
 ### Rate limits and resuming
 
@@ -194,7 +231,7 @@ comment text are not changed.
 - **Pacing.** The script pauses one second after each request that changes
   GitHub, as GitHub asks.
 - **Resuming.** A resumed run skips issues already up to date: same title,
-  body, state, labels, assignees and milestone. It also skips placeholders for
+  body, state, labels and milestone. It also skips placeholders for
   deleted bugs that are already closed. This saves GitHub's limit of about 500
   content changes per hour.
 
@@ -219,11 +256,11 @@ DVB bugs take roughly 12–14 hours.
 
 ### Before a permanent migration
 
-- [ ] **GitHub logins for contributors.** Collect contributors' GitHub logins.
-      Have the script read the email-to-login mapping from a local CSV file
-      given on the command line, rather than from `EMAIL2LOGIN` in the script,
-      so the addresses are not published in this repository. Mapped users
-      become @mentions and assignees.
+- [x] **GitHub logins for contributors.** The script reads the
+      email-to-login mapping from a CSV file (`-n`). Contributors' GitHub
+      logins still need to be collected.
+- [ ] **Assigning issues.** Assign the imported issues separately, i.e. with
+      a script that assigns a user's issues by email address.
 - [ ] **Email addresses in comment text.** About 300 full addresses appear
       in comment text, mostly quoted emails. Shorten them, as is already done
       in the issue headers.
