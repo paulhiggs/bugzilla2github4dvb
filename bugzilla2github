@@ -119,6 +119,9 @@ SHOW_EMAILS = False
 # only assigns each of these people the imported issues on GitHub whose
 # "To:" line names them.
 ASSIGN_EMAILS = []
+# Real names from the "name" column of the -n CSV file, by address (see
+# logins_load()), used by -a to tell people apart
+CSV_NAMES = {}
 
 # Global convertion dictionaries
 # Bugzilla email to GitHub login. Mapped users are linked to their GitHub
@@ -840,6 +843,16 @@ def assign_emails_check():
     Checks that every -a address has a GitHub login (in EMAIL2LOGIN or the
     -n CSV file) and that the login exists on GitHub.
 
+    Imported issues show people as "Name (user)", where user is the part of
+    the address before the "@", so -a matches on both (see
+    person_matches()). Other addresses in the CSV file with the same user
+    part are checked here:
+      - the same name: the same person at another address, i.e. after a
+        change of employer. Their issues are assigned too, so both
+        addresses must map to the same login;
+      - a different name: told apart by the name;
+      - no name to compare: cannot be told apart, so -a stops.
+
     Returns:
         A dictionary of the -a addresses to their GitHub logins.
     """
@@ -850,6 +863,35 @@ def assign_emails_check():
             print("Error: -a address '%s' has no GitHub login "
                   "(add it to the -n CSV file)" % email)
             exit(1)
+        user = email.split("@")[0]
+        names = CSV_NAMES.get(email, set())
+        for other in sorted(CSV_NAMES):
+            if other == email or other.split("@")[0] != user:
+                continue
+            other_names = CSV_NAMES[other]
+            if names & other_names:
+                other_login = email_login(other)
+                if other_login and other_login.lower() != login.lower():
+                    print("Error: -a address '%s' and another address in "
+                          "the CSV file have the same name and the same "
+                          "part before the '@', so they cannot be told "
+                          "apart in the issues, but they are mapped to "
+                          "different GitHub logins (%s and %s)"
+                          % (email, login, other_login))
+                    exit(1)
+                print("\t%s: another address in the CSV file has the same "
+                      "name and '%s': treated as the same person"
+                      % (email, user))
+            elif not names or not other_names:
+                print("Error: -a address '%s' and another address in the "
+                      "CSV file share '%s' before the '@', and there is no "
+                      "name to tell them apart: add the 'name' column to "
+                      "the CSV file" % (email, user))
+                exit(1)
+            else:
+                # Another person: an issue showing only the user part,
+                # with no name, cannot be told apart (see person_matches())
+                person_matches.others.add(email)
         if not github_get("/users/" + login):
             print("Error checking user '%s' on GitHub" % login)
             exit(1)
@@ -890,17 +932,19 @@ def github_imported_issues():
 def body_assignee(body):
     """
     Reads who the Bugzilla bug was assigned to from the "To:" line in the
-    header of an imported issue. Depending on the import options, the line
-    has the full address (-m), a GitHub login, or only the part of the
-    address before the "@", i.e.:
-        To:   Jane Doe ([jane@example.com](mailto:jane@example.com))
-        To:   [@janedoe](https://github.com/janedoe)
-        To:   @janedoe   (older imports)
+    header of an imported issue, i.e.:
+        To:   [@janedoe](https://github.com/janedoe)   (mapped login)
+        To:   @janedoe                                 (older imports)
         To:   Jane Doe (jane)
+        To:   jane                                     (no real name)
+        To:   Jane Doe ([jane@example.com](mailto:jane@example.com))  (-m)
+
+    Matching does not depend on -m: with -m, only the part of the address
+    before the "@" is used, as without it.
 
     Returns:
-        A tuple (kind, value), where kind is "email", "login" or "user",
-        or None if the issue has no "To:" line.
+        ("login", login), ("person", user, name or None), or None if the
+        issue has no "To:" line.
     """
     header = (body or "").split("\n# " + BUG_SIGNATURE, 1)
     if len(header) < 2:
@@ -911,26 +955,53 @@ def body_assignee(body):
     if not to or not to.group(1):
         return None
     to = to.group(1)
-    email = re.search(r"\(mailto:([^)\s]+)\)", to)
-    if email:
-        return ("email", email.group(1).lower())
     login = re.match(r"\[?@([A-Za-z0-9][A-Za-z0-9-]*)", to)
     if login:
         return ("login", login.group(1).lower())
-    # "Name (user)" or "user", with Markdown escapes removed
-    user = re.search(r"\(([^()]*)\)$", to)
-    user = user.group(1) if user else to
-    return ("user", re.sub(r"\\(.)", r"\1", user).strip().lower())
+    email = re.search(r"\[[^\]]*\]\(mailto:([^)\s]+)\)", to)
+    if email:
+        # -m: "Name ([address](mailto:address))" or "[address](mailto:...)"
+        name = to[:email.start()].rstrip(" (") or None
+        user = email.group(1).split("@")[0]
+    else:
+        person = re.match(r"^(.*\S)[ \t]+\(([^()]*)\)$", to)
+        name, user = person.groups() if person else (None, to)
+    # Remove Markdown escapes, see markdown_escape()
+    if name:
+        name = re.sub(r"\\(.)", r"\1", name)
+    user = re.sub(r"\\(.)", r"\1", user).strip().lower()
+    return ("person", user, name)
 
 
-def assignee_matches(assignee, email, login):
-    """Checks if a body_assignee() result is the -a address or its login."""
-    kind, value = assignee
-    if kind == "email":
-        return value == email
-    if kind == "login":
-        return value == login.lower()
-    return value == email.split("@")[0]
+def person_matches(assignee, email, login):
+    """
+    Checks if a body_assignee() result is the -a address or its login.
+
+    A person matches on the part of the address before the "@" and, when
+    the issue shows a name and the CSV file has names for the address, on
+    the name too. assign_emails_check() makes sure that is unambiguous.
+
+    An issue showing the user part only (no name) matches unless another
+    person in the CSV file has the same user part. Then it matches only if
+    the address's name is the user part itself, which the import shows
+    alone (see email2login()).
+    """
+    if assignee[0] == "login":
+        return assignee[1] == login.lower()
+    _, user, name = assignee
+    if user != email.split("@")[0]:
+        return False
+    names = CSV_NAMES.get(email, set())
+    if name and names:
+        return name_key(name) in names
+    if not name and email in person_matches.others:
+        return name_key(user) in names
+    return True
+
+
+# -a addresses that share the user part with another person in the CSV
+# file, set by assign_emails_check()
+person_matches.others = set()
 
 
 def github_issues_assign():
@@ -941,34 +1012,30 @@ def github_issues_assign():
     Existing assignees are kept.
     """
     logins = assign_emails_check()
-    # Issues imported without -m show only the part of the address before
-    # the "@", which must then name one -a address only
-    users = {}
-    for email in logins:
-        users.setdefault(email.split("@")[0], []).append(email)
-    for user, emails in users.items():
-        if len(emails) > 1:
-            print("Error: -a addresses %s cannot be told apart in issues "
-                  "imported without -m: give them in separate runs"
-                  % ", ".join(emails))
-            exit(1)
 
     print("===> Listing the imported issues on GitHub...")
     imported = github_imported_issues()
     print("\t%d imported issues found" % len(imported))
 
     print("===> Assigning the issues...")
-    assigned = already = partial = 0
+    assigned = already = 0
     for bug_id in sorted(imported):
         github_issue = imported[bug_id]
         assignee = body_assignee(github_issue["body"])
         if not assignee:
             continue
-        for email, login in logins.items():
-            if assignee_matches(assignee, email, login):
-                break
-        else:
+        matches = [(email, login) for email, login in logins.items()
+                   if person_matches(assignee, email, login)]
+        if not matches:
             continue
+        if len({login.lower() for _, login in matches}) > 1:
+            # i.e. two -a addresses with the same name and user part
+            print("WARNING: issue #%d (Bug %d) matches several -a addresses "
+                  "(%s), not assigned"
+                  % (github_issue["number"], bug_id,
+                     ", ".join(email for email, _ in matches)))
+            continue
+        email, login = matches[0]
         id = github_issue["number"]
         current = [a["login"].lower() for a in github_issue["assignees"]]
         if login.lower() in current:
@@ -976,13 +1043,8 @@ def github_issues_assign():
                   % (id, bug_id, login))
             already += 1
             continue
-        if assignee[0] == "user":
-            # Only the part before the "@" was compared
-            partial += 1
-        print("\tassigning issue #%d (Bug %d) to %s%s..."
-              % (id, bug_id, login,
-                 " (matched by '%s' only)" % assignee[1]
-                 if assignee[0] == "user" else ""))
+        print("\tassigning issue #%d (Bug %d) to %s..."
+              % (id, bug_id, login))
         r = github_post("issues/%d/assignees" % id,
                         {"assignees": [login]}, ["assignees"])
         if not r:
@@ -996,10 +1058,6 @@ def github_issues_assign():
         else:
             assigned += 1
     print("\t%d issues assigned, %d already assigned" % (assigned, already))
-    if partial:
-        print("WARNING: %d issues show only the part of the address before "
-              "the '@' (imported without -m), so they were matched by it "
-              "only" % partial)
 
 
 ########################################################################
@@ -1156,6 +1214,11 @@ def ids2ids(ids):
     return ", ".join(issue)
 
 
+def name_key(name):
+    """Normalises a real name for comparison: case and spaces ignored."""
+    return " ".join((name or "").split()).casefold()
+
+
 def logins_load(path):
     """
     Reads the email to GitHub login mapping from a CSV file into
@@ -1163,6 +1226,10 @@ def logins_load(path):
     "github_login"; other columns are ignored. Rows with no login are
     skipped. A login from the file overrides EMAIL2LOGIN. Only the number
     of mappings is printed, never the addresses.
+
+    The optional "name" column (several names may be separated by ";") is
+    kept in CSV_NAMES for every row, with or without a login, so that -a
+    can tell apart people whose addresses share the part before the "@".
     """
     try:
         # utf-8-sig reads files with or without a byte order mark
@@ -1178,11 +1245,17 @@ def logins_load(path):
         exit(1)
     email_col = header.index("email")
     login_col = header.index("github_login")
+    name_col = header.index("name") if "name" in header else None
     logins = {}
     for line, row in enumerate(rows[1:], 2):
         email = row[email_col].strip().lower() if email_col < len(row) else ""
         login = row[login_col].strip() if login_col < len(row) else ""
         login = login.lstrip("@").strip()
+        if email:
+            names = CSV_NAMES.setdefault(email, set())
+            if name_col is not None and name_col < len(row):
+                names.update(name_key(n) for n in row[name_col].split(";")
+                             if name_key(n))
         if not email or not login:
             continue
         if email in logins and logins[email].lower() != login.lower():
