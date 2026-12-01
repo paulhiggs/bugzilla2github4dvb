@@ -234,8 +234,9 @@ comment text are not changed.
 `-n FILE` reads the Bugzilla email to GitHub login mapping from a CSV file,
 so the addresses do not have to be in the script, which is published in this
 repository. The file needs a header row with the columns `email` and
-`github_login`, in any order and case; other columns, such as `name`, are
-ignored:
+`github_login`, in any order and case. An optional `name` column (several
+names can be separated by `;`) is used by `-a` to tell people apart; other
+columns are ignored:
 
 ```csv
 name,email,github_login
@@ -275,14 +276,30 @@ once.
 - The script lists the imported issues on GitHub and reads the Bugzilla
   assignee from the `To:` line in each issue's header. An issue is assigned
   to the address's GitHub user when that line shows:
-  - the full address (issues imported with `-m`);
   - the user's GitHub login (`[@login](...)`, or `@login` from older
     imports);
-  - or only the part of the address before the `@`, i.e. `Jane Doe (jane)`
-    (issues imported without `-m`). This could also be someone with the
-    same name at another domain, so the script says which issues were
-    matched this way. Two `-a` addresses with the same part before the `@`
-    must be given in separate runs.
+  - or the person as the import shows them, `Jane Doe (jane)`: the part of
+    the address before the `@` must match, and the name too when the `-n`
+    file has a `name` for the address.
+
+  Matching does not depend on `-m`: a public repository never shows full
+  addresses, so `-a` uses only what a normal import shows. In issues
+  imported with `-m`, only the part before the `@` of the address is used.
+- Other addresses in the `-n` file with the same part before the `@` are
+  checked before anything is changed. The file should therefore list every
+  Bugzilla address, as the generated contributors file does:
+  - **the same name**: the same person at another address, for example
+    after a change of employer. Their issues are assigned too, so both
+    addresses must have the same login, or the script stops;
+  - **a different name**: another person, told apart by the name. An issue
+    showing only `jane`, without a name, is then not assigned, unless the
+    address's own name is `jane`;
+  - **no name to compare**: the script stops and asks for the `name`
+    column.
+
+  On the DVB data, this assigns exactly each assignee's bugs, with or
+  without `-m`: 7 people have two addresses with the same name and the same
+  part before the `@`.
 - GitHub notifies the assigned users. Other assignees are kept, and issues
   already assigned to the user are skipped.
 - GitHub only assigns users who have access to the repository; the script
