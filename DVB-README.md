@@ -30,8 +30,8 @@ python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
 python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
     -n logins.csv -m -f
 
-# Later, when contributors have sent their GitHub logins (added to the CSV
-# file): update and assign only their issues
+# Assign issues to contributors, by email address, at any time after the
+# import (their GitHub logins must be in the CSV file)
 python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
     -n logins.csv -a jane.doe@example.com,john@example.com -f
 ```
@@ -225,29 +225,27 @@ profile link or the Bugzilla name, for example
 `Jane Doe ([jane.doe@example.com](mailto:jane.doe@example.com))`. Use it
 only for a private repository.
 
-### Assigning issues later (`-a`)
+### Assigning issues (`-a`)
 
-`-a EMAIL[,EMAIL...]` does not import. It is for when contributors send
-their GitHub logins after the import: add them to the CSV file and run the
-script with their addresses. `-a` can be given more than once.
+`-a EMAIL[,EMAIL...]` only assigns issues. It does not import, and does not
+change any issue text, label or milestone. It can be run at any time after
+the import, separately from it, i.e. when contributors send their GitHub
+logins. `-a` can be given more than once.
 
 - Every address must have a GitHub login (in the `-n` file or
   `EMAIL2LOGIN`), and the login must exist on GitHub, or the script stops
   before changing anything.
-- Only the issues already on GitHub that mention one of the addresses (as
-  reporter, assignee, CC, commenter, attacher or flag setter) are changed.
-  Issues are found by the Bugzilla bug number in their description, so
-  renumbered issues are found too. Bugs not on GitHub yet are skipped, not
-  created.
-- Those issues are rebuilt, so the people show as GitHub profile links. As
-  in a normal run, every login in the CSV file is used, not only the `-a`
-  ones. Issues already up to date are not changed.
-- Each issue whose Bugzilla assignee is one of the addresses is assigned to
-  that GitHub user. GitHub notifies them, which is the point. Other
-  assignees are kept. GitHub only assigns users who have access to the
-  repository; the script warns when it does not.
-- With `-e`, only the issue description is rebuilt, because the beta API
-  imports comments separately.
+- The bugs assigned to each address are read from the XML file (`-x`).
+  Their issues are found on GitHub by the Bugzilla bug number in the issue
+  description, so renumbered issues are found too, whatever options the
+  import was run with.
+- Each of those issues is assigned to the address's GitHub user, and GitHub
+  notifies them. Other assignees are kept. Issues already assigned to them
+  and bugs not on GitHub are skipped.
+- GitHub only assigns users who have access to the repository; the script
+  warns when it does not.
+- Other options that only matter for an import (`-b`, `-k`, `-c`, `-m`,
+  `-e`) are ignored.
 
 Without `-f`, nothing is changed, as in a normal run.
 

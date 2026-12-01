@@ -105,10 +105,9 @@ LOGINS_CSV = ""
 # Show full email addresses as mailto: links (-m), i.e. for a private repo.
 # By default only the part before the "@" is shown.
 SHOW_EMAILS = False
-# Email addresses to assign (-a). When given, the script does not import:
-# it updates the already imported issues that mention these people, so
-# they are shown as GitHub accounts, and assigns each of them the issues
-# assigned to them in Bugzilla.
+# Email addresses to assign (-a). When given, the script does not import
+# or change any issue text: it only assigns each of these people the issues
+# on GitHub that are assigned to them in the Bugzilla export.
 ASSIGN_EMAILS = []
 
 # Global convertion dictionaries
@@ -370,8 +369,6 @@ def github_issue_add_beta(id, issue):
     # Convert issue to beta import API
     comments = issue.pop("comments", [])
     attachments = issue.pop("attachments", [])
-    people = issue.pop("people", set())
-    assigned_to = issue.pop("assigned_to", "")
     old_id = issue.pop("id", 0)
     milestone = issue.pop("milestone", None)
     if milestone is not None:
@@ -387,8 +384,6 @@ def github_issue_add_beta(id, issue):
     issue["id"] = old_id
     issue["milestone"] = milestone
     issue["attachments"] = attachments
-    issue["people"] = people
-    issue["assigned_to"] = assigned_to
 
     if FORCE_UPDATES:
         # Wait until the issue is imported
@@ -882,59 +877,74 @@ def github_imported_issues():
         page += 1
 
 
-def github_issues_assign(issues):
+def bugs_assignees(xml_root):
     """
-    Updates the imported issues that mention the -a addresses, so they show
-    these people as GitHub accounts, and assigns each of them the issues
-    assigned to them in Bugzilla. Other issues are not changed, and no
-    issue is created. Existing assignees are kept.
+    Reads the Bugzilla assignee of each bug in the export.
+
+    Returns:
+        A dictionary of Bugzilla bug ids to assignee email addresses
+        (lower case).
+    """
+    assignees = {}
+    for xml_bug in xml_root.iter("bug"):
+        bug_id = (xml_bug.findtext("bug_id") or "").strip()
+        email = (xml_bug.findtext("assigned_to") or "").strip().lower()
+        if bug_id.isdigit() and email:
+            assignees[int(bug_id)] = email
+    return assignees
+
+
+def github_issues_assign(assignees):
+    """
+    Assigns each -a address the issues on GitHub whose Bugzilla bug is
+    assigned to it. Nothing else is changed: no issue text, label or
+    milestone, and no issue is created. Existing assignees are kept.
 
     Args:
-        issues: Dictionary of issues converted from Bugzilla export.
+        assignees: Dictionary of Bugzilla bug ids to assignee emails.
     """
     logins = assign_emails_check()
+    bugs = {id: logins[email] for id, email in assignees.items()
+            if email in logins}
+    print("\t%d bugs in the export are assigned to these addresses"
+          % len(bugs))
+    if not bugs:
+        return
     print("===> Listing the imported issues on GitHub...")
     imported = github_imported_issues()
     print("\t%d imported issues found" % len(imported))
 
-    print("===> Updating the issues of the -a addresses...")
-    updated = assigned = missing = 0
-    for bug_id in sorted(issues):
-        issue = issues[bug_id]
-        people = issue["people"] & set(logins)
-        if not people:
-            continue
+    print("===> Assigning the issues...")
+    assigned = already = missing = 0
+    for bug_id in sorted(bugs):
+        login = bugs[bug_id]
         github_issue = imported.get(bug_id)
         if not github_issue:
-            print("\tBug %d is not on GitHub yet, skipping..." % bug_id)
+            print("\tBug %d is not on GitHub, skipping..." % bug_id)
             missing += 1
             continue
         id = github_issue["number"]
-        if github_issue_unchanged(github_issue, issue):
-            print("\tissue #%d is the Bug %d, up to date" % (id, bug_id))
-        else:
-            print("\tissue #%d is the Bug %d, updating..." % (id, bug_id))
-            github_issue_update(id, issue)
-            updated += 1
-        login = logins.get(issue["assigned_to"])
         current = [a["login"].lower() for a in github_issue["assignees"]]
-        if login and login.lower() not in current:
-            print("\tassigning issue #%d to %s..." % (id, login))
-            r = github_post("issues/%d/assignees" % id,
-                            {"assignees": [login]}, ["assignees"])
-            if not r:
-                print("Error assigning issue #%d on GitHub:\n%s"
-                      % (id, r.text))
-                exit(1)
-            if FORCE_UPDATES and login.lower() not in [
-                    a["login"].lower() for a in r.json()["assignees"]]:
-                # GitHub ignores users who cannot be assigned in the repo
-                print("WARNING: GitHub did not assign issue #%d to %s: they "
-                      "need access to the repository" % (id, login))
-            else:
-                assigned += 1
-    print("\t%d issues updated, %d assigned, %d not on GitHub yet"
-          % (updated, assigned, missing))
+        if login.lower() in current:
+            print("\tissue #%d (Bug %d) is already assigned to %s"
+                  % (id, bug_id, login))
+            already += 1
+            continue
+        print("\tassigning issue #%d (Bug %d) to %s..." % (id, bug_id, login))
+        r = github_post("issues/%d/assignees" % id,
+                        {"assignees": [login]}, ["assignees"])
+        if not r:
+            print("Error assigning issue #%d on GitHub:\n%s" % (id, r.text))
+            exit(1)
+        if FORCE_UPDATES and login.lower() not in [
+                a["login"].lower() for a in r.json()["assignees"]]:
+            # GitHub ignores users who cannot be assigned in the repo
+            print("WARNING: GitHub did not assign issue #%d to %s: they "
+                  "need access to the repository" % (id, login))
+        else:
+            assigned += 1
+    print("\t%d issues assigned, %d already assigned, %d bugs not on GitHub"
+          % (assigned, already, missing))
 
 
 ########################################################################
@@ -1161,8 +1171,6 @@ def email2login(email, name):
     With -m, the full email address is shown as well, as a mailto: link.
     """
     email = (email or "").strip()
-    if email:
-        email2login.seen.add(email.lower())
     login = email_login(email)
     address = ""
     if SHOW_EMAILS and email:
@@ -1174,11 +1182,6 @@ def email2login(email, name):
     if name and "@" not in name and name != email.split("@")[0]:
         return "%s (%s)" % (markdown_escape(name), address or user)
     return address or user
-
-
-# Emails converted by email2login() since it was last cleared, i.e. all
-# the people in one bug (see bug2issue())
-email2login.seen = set()
 
 
 def emails2logins(emails):
@@ -1566,7 +1569,6 @@ def bug2issue(bug):
     issue = new_issue(bug.pop("bug_id"), False)
     attachments = {}
     used_attachments = set()
-    email2login.seen.clear()
 
     # Convert attachments if any
     if "attachment" in bug:
@@ -1596,7 +1598,6 @@ def bug2issue(bug):
                              bug.pop("reporter.name", None))
     # Show assigned_to (it is not set as GitHub assignee, so the import
     # notifies nobody; see -a)
-    issue["assigned_to"] = (bug.get("assigned_to") or "").strip().lower()
     assigned_to = email2login(bug.pop("assigned_to"),
                               bug.pop("assigned_to.name", None))
     # Convert product and component to labels
@@ -1729,8 +1730,6 @@ def bug2issue(bug):
     else:
         issue["body"] += "\n".join(body) + "\n\n" + \
             "\n".join(issue["comments"])
-    # Everyone in the bug, for -a
-    issue["people"] = set(email2login.seen)
     # Get unique labels (GitHub label names are case-insensitive)
     labels = {}
     for label in issue["labels"]:
@@ -1916,10 +1915,9 @@ def usage():
     print("\t    as links to their GitHub profile (not notified, not assigned)")
     print("\t-m  show full email addresses as mailto: links (for a private")
     print("\t    repo); by default only the part before the '@' is shown")
-    print("\t-a  do not import: update only the issues already on GitHub that")
-    print("\t    mention these addresses, and assign each address the issues")
-    print("\t    assigned to it in Bugzilla. Every address needs a GitHub")
-    print("\t    login (-n). Can be given more than once")
+    print("\t-a  do not import: only assign each address the issues on GitHub")
+    print("\t    whose bug is assigned to it in the XML file. Every address")
+    print("\t    needs a GitHub login (-n). Can be given more than once")
     print("\t-e  use GitHub beta import API")
     print("\t-h  usage information")
     print("\t-f  force updates (actually post the changes to GitHub)")
@@ -2021,6 +2019,11 @@ def main(argv):
         logins_load(LOGINS_CSV)
     if ASSIGN_EMAILS:
         print("\tAssigning addresses:      %d" % len(ASSIGN_EMAILS))
+        xml_root = xml.etree.ElementTree.parse(XML_FILE).getroot()
+        print("===> Checking the GitHub logins of the -a addresses...")
+        github_issues_assign(bugs_assignees(xml_root))
+        print("===> All done.")
+        return
     if BUGZILLA_URL:
         GITHUB_BRANCH = github_branch_get()
         print("\tAttachments from:         %s" % BUGZILLA_URL)
@@ -2041,12 +2044,8 @@ def main(argv):
     print("===> Checking if all the milestones exist on GitHub...")
     github_milestones_create(issues)
 
-    if ASSIGN_EMAILS:
-        print("===> Checking the GitHub logins of the -a addresses...")
-        github_issues_assign(issues)
-    else:
-        print("===> Posting Bugzilla reports to GitHub Issue Tracker...")
-        github_issues_add(issues)
+    print("===> Posting Bugzilla reports to GitHub Issue Tracker...")
+    github_issues_add(issues)
     print("===> All done.")
 
 
