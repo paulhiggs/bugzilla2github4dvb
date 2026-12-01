@@ -32,7 +32,7 @@ python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
 
 # Assign issues to contributors, by email address, at any time after the
 # import (their GitHub logins must be in the CSV file)
-python bugzilla2github -x export.xml -o OWNER -r REPO -t TOKEN \
+python bugzilla2github -o OWNER -r REPO -t TOKEN \
     -n logins.csv -a jane.doe@example.com,john@example.com -f
 ```
 
@@ -227,24 +227,31 @@ only for a private repository.
 
 ### Assigning issues (`-a`)
 
-`-a EMAIL[,EMAIL...]` only assigns issues. It does not import, and does not
-change any issue text, label or milestone. It can be run at any time after
-the import, separately from it, i.e. when contributors send their GitHub
-logins. `-a` can be given more than once.
+`-a EMAIL[,EMAIL...]` only assigns issues. It does not import, does not
+change any issue text, label or milestone, and uses only the GitHub API: no
+XML file and no Bugzilla. It can be run at any time after the import, i.e.
+when contributors send their GitHub logins. `-a` can be given more than
+once.
 
 - Every address must have a GitHub login (in the `-n` file or
   `EMAIL2LOGIN`), and the login must exist on GitHub, or the script stops
   before changing anything.
-- The bugs assigned to each address are read from the XML file (`-x`).
-  Their issues are found on GitHub by the Bugzilla bug number in the issue
-  description, so renumbered issues are found too, whatever options the
-  import was run with.
-- Each of those issues is assigned to the address's GitHub user, and GitHub
-  notifies them. Other assignees are kept. Issues already assigned to them
-  and bugs not on GitHub are skipped.
+- The script lists the imported issues on GitHub and reads the Bugzilla
+  assignee from the `To:` line in each issue's header. An issue is assigned
+  to the address's GitHub user when that line shows:
+  - the full address (issues imported with `-m`);
+  - the user's GitHub login (`[@login](...)`, or `@login` from older
+    imports);
+  - or only the part of the address before the `@`, i.e. `Jane Doe (jane)`
+    (issues imported without `-m`). This could also be someone with the
+    same name at another domain, so the script says which issues were
+    matched this way. Two `-a` addresses with the same part before the `@`
+    must be given in separate runs.
+- GitHub notifies the assigned users. Other assignees are kept, and issues
+  already assigned to the user are skipped.
 - GitHub only assigns users who have access to the repository; the script
   warns when it does not.
-- Other options that only matter for an import (`-b`, `-k`, `-c`, `-m`,
+- Options that only matter for an import (`-x`, `-b`, `-k`, `-c`, `-m`,
   `-e`) are ignored.
 
 Without `-f`, nothing is changed, as in a normal run.

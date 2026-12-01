@@ -106,8 +106,9 @@ LOGINS_CSV = ""
 # By default only the part before the "@" is shown.
 SHOW_EMAILS = False
 # Email addresses to assign (-a). When given, the script does not import
-# or change any issue text: it only assigns each of these people the issues
-# on GitHub that are assigned to them in the Bugzilla export.
+# or change any issue text, and does not read Bugzilla or the XML file: it
+# only assigns each of these people the imported issues on GitHub whose
+# "To:" line names them.
 ASSIGN_EMAILS = []
 
 # Global convertion dictionaries
@@ -872,56 +873,92 @@ def github_imported_issues():
             if "pull_request" in github_issue:
                 continue
             bug_id = bug_id_parse(github_issue["body"] or "")
-            if bug_id > 0:
+            if bug_id:
                 imported[bug_id] = github_issue
         page += 1
 
 
-def bugs_assignees(xml_root):
+def body_assignee(body):
     """
-    Reads the Bugzilla assignee of each bug in the export.
+    Reads who the Bugzilla bug was assigned to from the "To:" line in the
+    header of an imported issue. Depending on the import options, the line
+    has the full address (-m), a GitHub login, or only the part of the
+    address before the "@", i.e.:
+        To:   Jane Doe ([jane@example.com](mailto:jane@example.com))
+        To:   [@janedoe](https://github.com/janedoe)
+        To:   @janedoe   (older imports)
+        To:   Jane Doe (jane)
 
     Returns:
-        A dictionary of Bugzilla bug ids to assignee email addresses
-        (lower case).
+        A tuple (kind, value), where kind is "email", "login" or "user",
+        or None if the issue has no "To:" line.
     """
-    assignees = {}
-    for xml_bug in xml_root.iter("bug"):
-        bug_id = (xml_bug.findtext("bug_id") or "").strip()
-        email = (xml_bug.findtext("assigned_to") or "").strip().lower()
-        if bug_id.isdigit() and email:
-            assignees[int(bug_id)] = email
-    return assignees
+    header = (body or "").split("\n# " + BUG_SIGNATURE, 1)
+    if len(header) < 2:
+        return None
+    # The header ends at the first empty line
+    header = header[1].split("\n\n", 1)[0]
+    to = re.search(r"^To:[ \t]*(.*?)[ \t]*$", header, re.M)
+    if not to or not to.group(1):
+        return None
+    to = to.group(1)
+    email = re.search(r"\(mailto:([^)\s]+)\)", to)
+    if email:
+        return ("email", email.group(1).lower())
+    login = re.match(r"\[?@([A-Za-z0-9][A-Za-z0-9-]*)", to)
+    if login:
+        return ("login", login.group(1).lower())
+    # "Name (user)" or "user", with Markdown escapes removed
+    user = re.search(r"\(([^()]*)\)$", to)
+    user = user.group(1) if user else to
+    return ("user", re.sub(r"\\(.)", r"\1", user).strip().lower())
 
 
-def github_issues_assign(assignees):
+def assignee_matches(assignee, email, login):
+    """Checks if a body_assignee() result is the -a address or its login."""
+    kind, value = assignee
+    if kind == "email":
+        return value == email
+    if kind == "login":
+        return value == login.lower()
+    return value == email.split("@")[0]
+
+
+def github_issues_assign():
     """
-    Assigns each -a address the issues on GitHub whose Bugzilla bug is
-    assigned to it. Nothing else is changed: no issue text, label or
-    milestone, and no issue is created. Existing assignees are kept.
-
-    Args:
-        assignees: Dictionary of Bugzilla bug ids to assignee emails.
+    Assigns each -a address the imported issues on GitHub whose "To:" line
+    names it (see body_assignee()). Only GitHub is used. Nothing else is
+    changed: no issue text, label or milestone, and no issue is created.
+    Existing assignees are kept.
     """
     logins = assign_emails_check()
-    bugs = {id: logins[email] for id, email in assignees.items()
-            if email in logins}
-    print("\t%d bugs in the export are assigned to these addresses"
-          % len(bugs))
-    if not bugs:
-        return
+    # Issues imported without -m show only the part of the address before
+    # the "@", which must then name one -a address only
+    users = {}
+    for email in logins:
+        users.setdefault(email.split("@")[0], []).append(email)
+    for user, emails in users.items():
+        if len(emails) > 1:
+            print("Error: -a addresses %s cannot be told apart in issues "
+                  "imported without -m: give them in separate runs"
+                  % ", ".join(emails))
+            exit(1)
+
     print("===> Listing the imported issues on GitHub...")
     imported = github_imported_issues()
     print("\t%d imported issues found" % len(imported))
 
     print("===> Assigning the issues...")
-    assigned = already = missing = 0
-    for bug_id in sorted(bugs):
-        login = bugs[bug_id]
-        github_issue = imported.get(bug_id)
-        if not github_issue:
-            print("\tBug %d is not on GitHub, skipping..." % bug_id)
-            missing += 1
+    assigned = already = partial = 0
+    for bug_id in sorted(imported):
+        github_issue = imported[bug_id]
+        assignee = body_assignee(github_issue["body"])
+        if not assignee:
+            continue
+        for email, login in logins.items():
+            if assignee_matches(assignee, email, login):
+                break
+        else:
             continue
         id = github_issue["number"]
         current = [a["login"].lower() for a in github_issue["assignees"]]
@@ -930,7 +967,13 @@ def github_issues_assign(assignees):
                   % (id, bug_id, login))
             already += 1
             continue
-        print("\tassigning issue #%d (Bug %d) to %s..." % (id, bug_id, login))
+        if assignee[0] == "user":
+            # Only the part before the "@" was compared
+            partial += 1
+        print("\tassigning issue #%d (Bug %d) to %s%s..."
+              % (id, bug_id, login,
+                 " (matched by '%s' only)" % assignee[1]
+                 if assignee[0] == "user" else ""))
         r = github_post("issues/%d/assignees" % id,
                         {"assignees": [login]}, ["assignees"])
         if not r:
@@ -943,8 +986,11 @@ def github_issues_assign(assignees):
                   "need access to the repository" % (id, login))
         else:
             assigned += 1
-    print("\t%d issues assigned, %d already assigned, %d bugs not on GitHub"
-          % (assigned, already, missing))
+    print("\t%d issues assigned, %d already assigned" % (assigned, already))
+    if partial:
+        print("WARNING: %d issues show only the part of the address before "
+              "the '@' (imported without -m), so they were matched by it "
+              "only" % partial)
 
 
 ########################################################################
@@ -1915,9 +1961,10 @@ def usage():
     print("\t    as links to their GitHub profile (not notified, not assigned)")
     print("\t-m  show full email addresses as mailto: links (for a private")
     print("\t    repo); by default only the part before the '@' is shown")
-    print("\t-a  do not import: only assign each address the issues on GitHub")
-    print("\t    whose bug is assigned to it in the XML file. Every address")
-    print("\t    needs a GitHub login (-n). Can be given more than once")
+    print("\t-a  do not import: only assign each address the imported issues")
+    print("\t    on GitHub whose 'To:' line names it. Uses GitHub only (no")
+    print("\t    XML file). Every address needs a GitHub login (-n). Can be")
+    print("\t    given more than once")
     print("\t-e  use GitHub beta import API")
     print("\t-h  usage information")
     print("\t-f  force updates (actually post the changes to GitHub)")
@@ -2005,8 +2052,11 @@ def main(argv):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     args_parse(argv)
-    print("===> Converting Bugzilla Bugs to GitHub Issues...")
-    print("\tSource XML file:          %s" % XML_FILE)
+    if ASSIGN_EMAILS:
+        print("===> Assigning imported GitHub Issues...")
+    else:
+        print("===> Converting Bugzilla Bugs to GitHub Issues...")
+        print("\tSource XML file:          %s" % XML_FILE)
     print("\tDestination GitHub owner: %s" % GITHUB_OWNER)
     print("\tDestination GitHub repo:  %s" % GITHUB_REPO)
     if DEBUG:
@@ -2019,9 +2069,8 @@ def main(argv):
         logins_load(LOGINS_CSV)
     if ASSIGN_EMAILS:
         print("\tAssigning addresses:      %d" % len(ASSIGN_EMAILS))
-        xml_root = xml.etree.ElementTree.parse(XML_FILE).getroot()
         print("===> Checking the GitHub logins of the -a addresses...")
-        github_issues_assign(bugs_assignees(xml_root))
+        github_issues_assign()
         print("===> All done.")
         return
     if BUGZILLA_URL:
