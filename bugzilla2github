@@ -32,6 +32,7 @@
 from __future__ import absolute_import
 from __future__ import print_function
 import base64
+import csv
 import datetime
 import hashlib
 import json
@@ -107,8 +108,22 @@ BUGZILLA_BATCH = 100
 # fetched only once. Defaults to "attachments" next to the XML file, or in
 # the current folder when the bugs are read with the REST API.
 ATTACHMENTS_CACHE = ""
+# CSV file with the email to GitHub login mapping (-n), with the columns
+# "email" and "github_login". It adds to and overrides EMAIL2LOGIN.
+LOGINS_CSV = ""
+# Show full email addresses as mailto: links (-m), i.e. for a private repo.
+# By default only the part before the "@" is shown.
+SHOW_EMAILS = False
+# Email addresses to assign (-a). When given, the script does not import
+# or change any issue text, and does not read Bugzilla or the XML file: it
+# only assigns each of these people the imported issues on GitHub whose
+# "To:" line names them.
+ASSIGN_EMAILS = []
 
 # Global convertion dictionaries
+# Bugzilla email to GitHub login. Mapped users are linked to their GitHub
+# profile, but are not @mentioned or assigned, so the import notifies
+# nobody. Better put the mapping in a CSV file (-n) than in this script.
 EMAIL2LOGIN = {
     "__name__": "email to GitHub login",
     "123@example.com": "login",
@@ -279,8 +294,6 @@ def github_issue_unchanged(github_issue, issue):
             and github_issue["state"] == issue["state"]
             and sorted(l["name"].lower() for l in github_issue["labels"])
             == sorted(l.lower() for l in issue["labels"])
-            and sorted(a["login"] for a in github_issue["assignees"])
-            == sorted(issue["assignees"])
             and milestone.get("number") == issue["milestone"])
 
 
@@ -322,8 +335,8 @@ def github_issue_update(id, issue):
     # TODO: There is no update functionality in beta API,
     # so we use stable API to update the issue
     r = github_post("issues/%d" % id, issue,
-                    ["title", "body", "state", "labels", "assignees",
-                     "milestone"], "PATCH")
+                    ["title", "body", "state", "labels", "milestone"],
+                    "PATCH")
     if not r:
         print("Error updating issue #%d on GitHub:\n%s" % (id, r.text))
         exit(1)
@@ -336,7 +349,7 @@ def github_issue_update(id, issue):
 def github_issue_add_stable(id, issue):
     # Note: this still does not guarantee the new issue will be added as #id
     r = github_post("issues", issue,
-                    ["title", "body", "labels", "assignees", "milestone"])
+                    ["title", "body", "labels", "milestone"])
     if not r:
         print("Error adding a new issue on GitHub:\n%s" % r.text)
         exit(1)
@@ -366,9 +379,6 @@ def github_issue_add_beta(id, issue):
     # Convert issue to beta import API
     comments = issue.pop("comments", [])
     attachments = issue.pop("attachments", [])
-    assignees = issue.pop("assignees", [])
-    if len(assignees) > 0:
-        issue["assignee"] = assignees[0]
     old_id = issue.pop("id", 0)
     milestone = issue.pop("milestone", None)
     if milestone is not None:
@@ -383,7 +393,6 @@ def github_issue_add_beta(id, issue):
     # Convert issue back to stable API
     issue["id"] = old_id
     issue["milestone"] = milestone
-    issue["assignees"] = assignees
     issue["attachments"] = attachments
 
     if FORCE_UPDATES:
@@ -826,24 +835,171 @@ def github_attachments_upload(issues):
             github_attachment_upload(attachment)
 
 
-def github_assignees_check(issues):
+def assign_emails_check():
     """
-    Checks if all the users assigned to all the issues are on GitHub.
+    Checks that every -a address has a GitHub login (in EMAIL2LOGIN or the
+    -n CSV file) and that the login exists on GitHub.
 
-    Args:
-        issues: A dictionary of converted Bugzilla reports.
+    Returns:
+        A dictionary of the -a addresses to their GitHub logins.
     """
-    a_set = set()
-    for id in issues:
-        for assignee in issues[id]["assignees"]:
-            a_set.add(assignee)
-
-    for assignee in a_set:
-        if not github_get("/users/" + assignee):
-            print("Error checking user '%s' on GitHub" % assignee)
+    logins = {}
+    for email in ASSIGN_EMAILS:
+        login = email_login(email)
+        if not login:
+            print("Error: -a address '%s' has no GitHub login "
+                  "(add it to the -n CSV file)" % email)
             exit(1)
+        if not github_get("/users/" + login):
+            print("Error checking user '%s' on GitHub" % login)
+            exit(1)
+        print("\t%s -> %s" % (email, login))
+        logins[email] = login
+    return logins
+
+
+def github_imported_issues():
+    """
+    Lists the issues already on GitHub that were imported from Bugzilla.
+
+    Returns:
+        A dictionary of Bugzilla bug ids to json-encoded GitHub issues.
+    """
+    imported = {}
+    page = 1
+    while True:
+        r = github_get("issues", params={"state": "all", "per_page": 100,
+                                         "page": page,
+                                         "sort": "created",
+                                         "direction": "asc"})
+        if not r:
+            print("Error listing the issues on GitHub:\n%s" % r.text)
+            exit(1)
+        github_issues = r.json()
+        if not github_issues:
+            return imported
+        for github_issue in github_issues:
+            if "pull_request" in github_issue:
+                continue
+            bug_id = bug_id_parse(github_issue["body"] or "")
+            if bug_id:
+                imported[bug_id] = github_issue
+        page += 1
+
+
+def body_assignee(body):
+    """
+    Reads who the Bugzilla bug was assigned to from the "To:" line in the
+    header of an imported issue. Depending on the import options, the line
+    has the full address (-m), a GitHub login, or only the part of the
+    address before the "@", i.e.:
+        To:   Jane Doe ([jane@example.com](mailto:jane@example.com))
+        To:   [@janedoe](https://github.com/janedoe)
+        To:   @janedoe   (older imports)
+        To:   Jane Doe (jane)
+
+    Returns:
+        A tuple (kind, value), where kind is "email", "login" or "user",
+        or None if the issue has no "To:" line.
+    """
+    header = (body or "").split("\n# " + BUG_SIGNATURE, 1)
+    if len(header) < 2:
+        return None
+    # The header ends at the first empty line
+    header = header[1].split("\n\n", 1)[0]
+    to = re.search(r"^To:[ \t]*(.*?)[ \t]*$", header, re.M)
+    if not to or not to.group(1):
+        return None
+    to = to.group(1)
+    email = re.search(r"\(mailto:([^)\s]+)\)", to)
+    if email:
+        return ("email", email.group(1).lower())
+    login = re.match(r"\[?@([A-Za-z0-9][A-Za-z0-9-]*)", to)
+    if login:
+        return ("login", login.group(1).lower())
+    # "Name (user)" or "user", with Markdown escapes removed
+    user = re.search(r"\(([^()]*)\)$", to)
+    user = user.group(1) if user else to
+    return ("user", re.sub(r"\\(.)", r"\1", user).strip().lower())
+
+
+def assignee_matches(assignee, email, login):
+    """Checks if a body_assignee() result is the -a address or its login."""
+    kind, value = assignee
+    if kind == "email":
+        return value == email
+    if kind == "login":
+        return value == login.lower()
+    return value == email.split("@")[0]
+
+
+def github_issues_assign():
+    """
+    Assigns each -a address the imported issues on GitHub whose "To:" line
+    names it (see body_assignee()). Only GitHub is used. Nothing else is
+    changed: no issue text, label or milestone, and no issue is created.
+    Existing assignees are kept.
+    """
+    logins = assign_emails_check()
+    # Issues imported without -m show only the part of the address before
+    # the "@", which must then name one -a address only
+    users = {}
+    for email in logins:
+        users.setdefault(email.split("@")[0], []).append(email)
+    for user, emails in users.items():
+        if len(emails) > 1:
+            print("Error: -a addresses %s cannot be told apart in issues "
+                  "imported without -m: give them in separate runs"
+                  % ", ".join(emails))
+            exit(1)
+
+    print("===> Listing the imported issues on GitHub...")
+    imported = github_imported_issues()
+    print("\t%d imported issues found" % len(imported))
+
+    print("===> Assigning the issues...")
+    assigned = already = partial = 0
+    for bug_id in sorted(imported):
+        github_issue = imported[bug_id]
+        assignee = body_assignee(github_issue["body"])
+        if not assignee:
+            continue
+        for email, login in logins.items():
+            if assignee_matches(assignee, email, login):
+                break
         else:
-            print("\tassignee '%s' exists on GitHub" % assignee)
+            continue
+        id = github_issue["number"]
+        current = [a["login"].lower() for a in github_issue["assignees"]]
+        if login.lower() in current:
+            print("\tissue #%d (Bug %d) is already assigned to %s"
+                  % (id, bug_id, login))
+            already += 1
+            continue
+        if assignee[0] == "user":
+            # Only the part before the "@" was compared
+            partial += 1
+        print("\tassigning issue #%d (Bug %d) to %s%s..."
+              % (id, bug_id, login,
+                 " (matched by '%s' only)" % assignee[1]
+                 if assignee[0] == "user" else ""))
+        r = github_post("issues/%d/assignees" % id,
+                        {"assignees": [login]}, ["assignees"])
+        if not r:
+            print("Error assigning issue #%d on GitHub:\n%s" % (id, r.text))
+            exit(1)
+        if FORCE_UPDATES and login.lower() not in [
+                a["login"].lower() for a in r.json()["assignees"]]:
+            # GitHub ignores users who cannot be assigned in the repo
+            print("WARNING: GitHub did not assign issue #%d to %s: they "
+                  "need access to the repository" % (id, login))
+        else:
+            assigned += 1
+    print("\t%d issues assigned, %d already assigned" % (assigned, already))
+    if partial:
+        print("WARNING: %d issues show only the part of the address before "
+              "the '@' (imported without -m), so they were matched by it "
+              "only" % partial)
 
 
 ########################################################################
@@ -1000,21 +1156,87 @@ def ids2ids(ids):
     return ", ".join(issue)
 
 
+def logins_load(path):
+    """
+    Reads the email to GitHub login mapping from a CSV file into
+    EMAIL2LOGIN. The columns are found by their header names "email" and
+    "github_login"; other columns are ignored. Rows with no login are
+    skipped. A login from the file overrides EMAIL2LOGIN. Only the number
+    of mappings is printed, never the addresses.
+    """
+    try:
+        # utf-8-sig reads files with or without a byte order mark
+        with open(path, newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+    except (OSError, UnicodeDecodeError) as e:
+        print("Error reading logins CSV file '%s': %s" % (path, e))
+        exit(1)
+    header = [h.strip().lower() for h in rows[0]] if rows else []
+    if "email" not in header or "github_login" not in header:
+        print("Error reading logins CSV file '%s': the header row must have "
+              "the columns 'email' and 'github_login'" % path)
+        exit(1)
+    email_col = header.index("email")
+    login_col = header.index("github_login")
+    logins = {}
+    for line, row in enumerate(rows[1:], 2):
+        email = row[email_col].strip().lower() if email_col < len(row) else ""
+        login = row[login_col].strip() if login_col < len(row) else ""
+        login = login.lstrip("@").strip()
+        if not email or not login:
+            continue
+        if email in logins and logins[email].lower() != login.lower():
+            print("WARNING: logins CSV file line %d: the email is already "
+                  "mapped to another login, using '%s'" % (line, login))
+        logins[email] = login
+    EMAIL2LOGIN.update(logins)
+    print("\tLogins read from CSV:     %d" % len(logins))
+
+
+def email_login(email):
+    """Returns the GitHub login mapped to the email, or None."""
+    if not hasattr(email_login, "logins"):
+        # Case-insensitive lookup; later entries (i.e. from -n) win
+        email_login.logins = {
+            k.strip().lower(): v for k, v in EMAIL2LOGIN.items()
+            if k != "__name__" and v}
+    return email_login.logins.get((email or "").strip().lower())
+
+
+def markdown_escape(text):
+    """Escapes the characters that would format a name or an address."""
+    for char in "\\*_`~[]":
+        text = text.replace(char, "\\" + char)
+    return text
+
+
 def email2login(email, name):
     """
-    Converts email to a GitHub user login string. Emails mapped in
-    EMAIL2LOGIN become @mentions. Other emails are shown by the part before
-    the "@" only (with the real name, if Bugzilla has one), so the full
-    addresses are not published. No "@" is added to them, because that
-    would mention whichever unrelated GitHub user has that login.
+    Converts email to a string showing the user.
+
+    Emails mapped in EMAIL2LOGIN (or the -n CSV file) are shown as a link
+    to the user's GitHub profile, i.e. [@login](https://github.com/login).
+    A link is not a @mention, so the user is not notified by the import.
+
+    Other emails are shown by the part before the "@" only (with the real
+    name, if Bugzilla has one), so the full addresses are not published.
+    No "@" is added to them, because that would mention whichever unrelated
+    GitHub user has that login.
+
+    With -m, the full email address is shown as well, as a mailto: link.
     """
-    issue = str2list(EMAIL2LOGIN, email)
-    if issue:
-        return "@" + issue
-    user = email.split("@")[0]
-    if name and "@" not in name and name != user:
-        return "%s (%s)" % (name, user)
-    return user
+    email = (email or "").strip()
+    login = email_login(email)
+    address = ""
+    if SHOW_EMAILS and email:
+        address = "[%s](mailto:%s)" % (markdown_escape(email), email)
+    if login:
+        user = "[@%s](%s/%s)" % (login, GITHUB_WEB, login)
+        return "%s (%s)" % (user, address) if address else user
+    user = markdown_escape(email.split("@")[0])
+    if name and "@" not in name and name != email.split("@")[0]:
+        return "%s (%s)" % (markdown_escape(name), address or user)
+    return address or user
 
 
 def emails2logins(emails):
@@ -1768,9 +1990,10 @@ def bug2issue(bug):
     # Convert reporter to user login
     user_login = email2login(bug.pop("reporter"),
                              bug.pop("reporter.name", None))
-    # Convert assigned_to to assignees
-    issue["assignees"].append(
-        email2login(bug.pop("assigned_to"), bug.pop("assigned_to.name", None)))
+    # Show assigned_to (it is not set as GitHub assignee, so the import
+    # notifies nobody; see -a)
+    assigned_to = email2login(bug.pop("assigned_to"),
+                              bug.pop("assigned_to.name", None))
     # Convert product and component to labels
     product = bug.pop("product")
     component = bug.pop("component")
@@ -1816,7 +2039,7 @@ def bug2issue(bug):
         "# " + BUG_SIGNATURE + "%d" % issue["id"],
         "Date: " + issue["created_at"],
         "From: " + user_login,
-        "To:   " + ", ".join(issue["assignees"]),
+        "To:   " + assigned_to,
     ])
     if BUGZILLA_URL:
         body.append("Bugzilla: <%s>" % bugzilla_bug_url(issue["id"]))
@@ -1870,10 +2093,12 @@ def bug2issue(bug):
     if not isinstance(groups, list):
         groups = [groups]
     fields.append(("Restricted to groups", ", ".join(groups)))
+    flag = None
     if "flag.name" in bug:
-        fields.append(("Flag", "%s%s (set by %s)" % (
-            bug.pop("flag.name"), bug.pop("flag.status", ""),
-            email2login(bug.pop("flag.setter", ""), None))))
+        flag = "%s (set by %s)" % (
+            text2markdown(bug.pop("flag.name") + bug.pop("flag.status", ""))
+            .replace("|", r"\|"),
+            email2login(bug.pop("flag.setter", ""), None).replace("|", r"\|"))
         fields_ignore(bug, ["flag.id", "flag.type_id"])
     body.append("| Bugzilla field | Value |")
     body.append("| --- | --- |")
@@ -1882,6 +2107,8 @@ def bug2issue(bug):
             # Escape characters that would break the markdown table
             value = text2markdown(value.replace("\n", " ")).replace("|", r"\|")
             body.append("| %s | %s |" % (name, value))
+    if flag:
+        body.append("| Flag | %s |" % flag)
     body.append("")
     # All the attachments, so they can be found without reading every comment
     if attachments:
@@ -1897,7 +2124,6 @@ def bug2issue(bug):
     else:
         issue["body"] += "\n".join(body) + "\n\n" + \
             "\n".join(issue["comments"])
-    issue["assignees"] = [a[1:] for a in issue["assignees"] if a[0] == "@"]
     # Get unique labels (GitHub label names are case-insensitive)
     labels = {}
     for label in issue["labels"]:
@@ -1986,13 +2212,12 @@ def new_issue(id, dummy):
         dummy: Set True to create a new dummy issue.
 
     Returns:
-        A dictionary representing an issue with title, body, labels, assignees,
+        A dictionary representing an issue with title, body, labels,
         comments, id etc.
     """
     issue = {}
     body = []
     issue["labels"] = []
-    issue["assignees"] = []
     issue["comments"] = []
     issue["attachments"] = []
     issue["milestone"] = None
@@ -2087,6 +2312,7 @@ def usage():
     print("\t-o <GitHub owner> -r <GitHub repo> -t <GitHub access token>")
     print("\t[-b <Bugzilla URL>] [-k <Bugzilla API key>] [-c <cache folder>]")
     print("\t[-z <time zone>]")
+    print("\t[-n <logins CSV file>] [-m] [-a <email>[,<email>...]]")
     print("Where:")
     print("\t-x  read the bugs from this XML file (exported from Bugzilla)")
     print("\t-b  without -x, read the bugs from this Bugzilla with its REST")
@@ -2101,6 +2327,15 @@ def usage():
     print("\t-z  time zone of the dates in the issues when reading with the")
     print("\t    REST API, as in an XML export (default: %s)"
           % BUGZILLA_TIMEZONE)
+    print("\t-n  CSV file mapping Bugzilla emails to GitHub logins, with the")
+    print("\t    columns 'email' and 'github_login'. Mapped users are shown")
+    print("\t    as links to their GitHub profile (not notified, not assigned)")
+    print("\t-m  show full email addresses as mailto: links (for a private")
+    print("\t    repo); by default only the part before the '@' is shown")
+    print("\t-a  do not import: only assign each address the imported issues")
+    print("\t    on GitHub whose 'To:' line names it. Uses GitHub only (no")
+    print("\t    XML file or Bugzilla). Every address needs a GitHub login")
+    print("\t    (-n). Can be given more than once")
     print("\t-e  use GitHub beta import API")
     print("\t-h  usage information")
     print("\t-f  force updates (actually post the changes to GitHub)")
@@ -2121,9 +2356,10 @@ def args_parse(argv):
     global XML_FILE, GITHUB_OWNER, GITHUB_REPO, GITHUB_TOKEN
     global BUGZILLA_URL, BUGZILLA_API_KEY, ATTACHMENTS_CACHE
     global BUGZILLA_TIMEZONE
+    global LOGINS_CSV, SHOW_EMAILS, ASSIGN_EMAILS
 
     try:
-        opts, _ = getopt.getopt(argv, "ehfdo:r:t:x:b:k:c:z:")
+        opts, _ = getopt.getopt(argv, "ehfdmo:r:t:x:b:k:c:z:n:a:")
     except getopt.GetoptError:
         usage()
     for opt, arg in opts:
@@ -2159,13 +2395,23 @@ def args_parse(argv):
             ATTACHMENTS_CACHE = arg
         elif opt == "-z":
             BUGZILLA_TIMEZONE = arg
+        elif opt == "-n":
+            LOGINS_CSV = arg
+        elif opt == "-m":
+            SHOW_EMAILS = True
+        elif opt == "-a":
+            for email in re.split(r"[,;\s]+", arg):
+                email = email.strip().lower()
+                if email and email not in ASSIGN_EMAILS:
+                    ASSIGN_EMAILS.append(email)
     if not ATTACHMENTS_CACHE:
         ATTACHMENTS_CACHE = os.path.join(os.path.dirname(XML_FILE),
                                          "attachments")
 
-    # Check the arguments
-    if ((not XML_FILE and not BUGZILLA_URL) or not GITHUB_OWNER
-            or not GITHUB_REPO or not GITHUB_TOKEN):
+    # Check the arguments (-a uses GitHub only, so needs no XML file or
+    # Bugzilla URL)
+    if ((not XML_FILE and not BUGZILLA_URL and not ASSIGN_EMAILS)
+            or not GITHUB_OWNER or not GITHUB_REPO or not GITHUB_TOKEN):
         print("Error parsing arguments: please specify an XML file or a "
               "Bugzilla URL, GitHub owner, repo and token")
         print()
@@ -2183,19 +2429,32 @@ def main(argv):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     args_parse(argv)
-    print("===> Converting Bugzilla Bugs to GitHub Issues...")
-    if XML_FILE:
-        print("\tSource XML file:          %s" % XML_FILE)
+    if ASSIGN_EMAILS:
+        print("===> Assigning imported GitHub Issues...")
     else:
-        bugzilla_timezone_set()
-        print("\tSource Bugzilla REST API: %s" % BUGZILLA_URL)
-        print("\tDates shown in:           %s" % BUGZILLA_TIMEZONE)
+        print("===> Converting Bugzilla Bugs to GitHub Issues...")
+        if XML_FILE:
+            print("\tSource XML file:          %s" % XML_FILE)
+        else:
+            bugzilla_timezone_set()
+            print("\tSource Bugzilla REST API: %s" % BUGZILLA_URL)
+            print("\tDates shown in:           %s" % BUGZILLA_TIMEZONE)
     print("\tDestination GitHub owner: %s" % GITHUB_OWNER)
     print("\tDestination GitHub repo:  %s" % GITHUB_REPO)
     if DEBUG:
         print("\tDebug information:        on")
     if USE_BETA_API:
         print("\tUsing beta import API:    on")
+    if SHOW_EMAILS:
+        print("\tFull email addresses:     on")
+    if LOGINS_CSV:
+        logins_load(LOGINS_CSV)
+    if ASSIGN_EMAILS:
+        print("\tAssigning addresses:      %d" % len(ASSIGN_EMAILS))
+        print("===> Checking the GitHub logins of the -a addresses...")
+        github_issues_assign()
+        print("===> All done.")
+        return
     if BUGZILLA_URL:
         GITHUB_BRANCH = github_branch_get()
         print("\tAttachments from:         %s" % BUGZILLA_URL)
@@ -2222,8 +2481,6 @@ def main(argv):
     github_labels_create(issues)
     print("===> Checking if all the milestones exist on GitHub...")
     github_milestones_create(issues)
-    print("===> Checking if all the assignees exist on GitHub...")
-    github_assignees_check(issues)
 
     print("===> Posting Bugzilla reports to GitHub Issue Tracker...")
     github_issues_add(issues)
